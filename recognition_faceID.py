@@ -19,6 +19,8 @@ from datetime import datetime
 
 import cv2
 import numpy as np
+
+cv2.setNumThreads(int(os.environ.get("FACE_AI_THREADS", "2")))   # resize / mã hoá JPEG không chiếm mọi nhân
 from flask import Flask, Response, request
 from insightface.app import FaceAnalysis
 import paho.mqtt.client as mqtt
@@ -27,6 +29,8 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
+from camera_source import (open_camera, prepare_for_ai, is_ir_scene, FACE_IR_MODE,
+                           BacklightCompensator, BACKLIGHT_ENABLED)
 from face_store import (
     BASE_DIR, DB_PATH, TRASH_KEEP_DAYS,
     load_db, save_db, load_members, save_members, public_list,
@@ -42,7 +46,12 @@ DET_SIZE = (320, 320)
 CTX_ID = -1                            # -1 = CPU
 
 THRESHOLD = 0.8                        # Ngưỡng Cosine Similarity của InsightFace
-FRAME_SKIP = 5
+FRAME_SKIP = 4                         # dò mặt mỗi 4 khung (camera giới hạn 15 khung/giây -> ~4 lần dò/giây)
+# ---- Giới hạn CPU (để chừa nhân 2-3 cho chatbot qwen) ----
+AWAKE_MAX_FPS = 15                     # khi thức: xử lý tối đa 15 khung/giây (đủ bắt chớp mắt 40-500 ms)
+AI_THREADS = int(os.environ.get("FACE_AI_THREADS", "2"))   # số luồng cho ONNX (InsightFace) và OpenCV
+STRANGER_BACKOFF_SECONDS = 30.0        # cùng người lạ đứng lâu trước camera: giãn tần suất dò trong 30 s
+STRANGER_BACKOFF_INTERVAL = 1.0        # ... còn 1 lần dò mỗi giây (thành viên vẫn được nhận ra trong <= 1 s)
 MIN_FACE_SIZE = 60
 
 # Tách riêng Cooldown để cửa không mở lặp lại và không làm đầy thẻ nhớ
@@ -50,7 +59,9 @@ UNLOCK_COOLDOWN_SECONDS = 15.0         # Mở cửa xong nghỉ 15s (dài hơn 5
 FAIL_COOLDOWN_SECONDS = 5.0            # Thất bại nghỉ 5s
 UNKNOWN_LOG_COOLDOWN_SECONDS = 10.0    # Người lạ chỉ chụp ảnh & ghi log mỗi 10s/lần
 
-CAMERA_SOURCE = 0
+# "csi" = camera CSI cổng 22 pin của Pi 5 (Picamera2); "0" = webcam USB như trước.
+# Có thể đổi không cần sửa code: Environment=CAMERA_SOURCE=0 trong face_door.service.
+CAMERA_SOURCE = os.environ.get("CAMERA_SOURCE", "csi")
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
@@ -79,6 +90,8 @@ STREAM_HOST = "127.0.0.1"              # An toàn qua SSH tunnel (đổi "0.0.0.
 STREAM_PORT = 5000
 STREAM_FPS = 12
 STREAM_JPEG_QUALITY = 70
+# raw = stream hiện ảnh màu gốc; ai = hiện ĐÚNG ảnh AI đang nhận (xám + CLAHE + bù ngược sáng) + trạng thái
+STREAM_VIEW = os.environ.get("STREAM_VIEW", "raw").strip().lower()
 STREAM_USER = "admin"
 STREAM_PASSWORD = os.environ.get("STREAM_PASSWORD")
 
@@ -120,13 +133,21 @@ DEBUG_GAZE = True
 
 # ============ CẤU HÌNH MQTT ============
 
-MQTT_HOST = "749e4310b50e423c8876f553789253da.s1.eu.hivemq.cloud"
-MQTT_PORT = 8883
-MQTT_USERNAME = "hvt"
+# --- MQTT ---
+# Mặc định: HiveMQ Cloud (như cũ). Chạy không cần Internet: đặt trong /etc/smarthome-mqtt.env
+#   MQTT_HOST=127.0.0.1  MQTT_PORT=1883  MQTT_TLS=0  MQTT_USERNAME=pi  MQTT_PASSWORD=...
+# để nối Mosquitto trên chính Pi (Mosquitto tự bắc cầu lên HiveMQ khi có mạng).
+MQTT_HOST = os.environ.get("MQTT_HOST", "749e4310b50e423c8876f553789253da.s1.eu.hivemq.cloud")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "8883"))
+MQTT_TLS = os.environ.get("MQTT_TLS", "1") != "0"
+MQTT_USERNAME = os.environ.get("MQTT_USERNAME", "hvt")
 MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD")
 MQTT_CLIENT_ID = "raspi-face-recognition"
 
 TOPIC_FACE_UNLOCK = "home/livingroom/door/face_unlock"
+# Sự kiện cửa cho chatbot ghi lịch sử an ninh (không retained):
+#   {"status": "UNLOCKED"|"UNKNOWN"|"NO_PERMISSION"|..., "name": "...", "score": 0.61, "ts": 1732080000.0}
+TOPIC_FACE_EVENT = "smarthome/living_room/face/event"
 
 # --- Quản lý thành viên (hợp đồng với app Android) ---
 TOPIC_ENROLL_CMD = "smarthome/living_room/face/enroll/cmd"          # app -> Pi
@@ -151,6 +172,7 @@ MOTION_MAX_CELLS_FRAC = 0.8    # ngưỡng trên: >80% số ô đổi = đổi s
 MOTION_CONFIRM_HITS = 2        # cần 2 lần kiểm tra liên tiếp (chống nhiễu đèn/nắng)
 MOTION_BG_ALPHA = 0.05         # tốc độ cập nhật nền
 AWAKE_HOLD_SECONDS = 10.0      # thức thêm bao lâu sau lần thấy chuyển động/mặt cuối
+MOTION_DARK_MEAN = 70          # khung tối hơn mức này: giãn tương phản để còn thấy người cử động
 MOTION_ROI = None              # vd. (0.2, 0.0, 0.8, 1.0) = chỉ xét vùng cửa (tỉ lệ 0..1)
 
 
@@ -300,7 +322,9 @@ def setup_mqtt():
         mqtt_client = mqtt.Client(client_id=MQTT_CLIENT_ID)
 
     mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
-    mqtt_client.tls_set()
+    if MQTT_TLS:
+        mqtt_client.tls_set()
+    print(f"[MQTT] Broker: {MQTT_HOST}:{MQTT_PORT} (TLS={'bật' if MQTT_TLS else 'tắt'}, user={MQTT_USERNAME})")
     mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
     mqtt_client.on_connect = _on_connect
     mqtt_client.on_message = _on_message
@@ -353,8 +377,31 @@ def load_model():
         allowed_modules=["detection", "recognition"]
     )
     app.prepare(ctx_id=CTX_ID, det_size=DET_SIZE)
+    _limit_onnx_threads(app, AI_THREADS)
     print("[Model] InsightFace sẵn sàng.")
     return app
+
+
+def _limit_onnx_threads(app, n):
+    """ONNX Runtime mặc định dùng mọi nhân CPU. Tạo lại phiên của từng model InsightFace với n luồng
+    để nhận diện khuôn mặt không giành CPU của chatbot (qwen chạy trên nhân 2-3)."""
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = n
+    so.inter_op_num_threads = 1
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    for task, model in getattr(app, "models", {}).items():
+        path, sess = getattr(model, "model_file", None), getattr(model, "session", None)
+        if not path or sess is None:
+            continue
+        try:
+            model.session = ort.InferenceSession(path, sess_options=so, providers=sess.get_providers())
+            print(f"[Model] {task}: ONNX dùng {n} luồng.")
+        except Exception as e:
+            print(f"[WARN] Không giới hạn được luồng cho {task} ({e}), giữ mặc định.")
 
 
 class FaceLandmarkerWrapper:
@@ -527,7 +574,7 @@ def analyze_gaze(face_mesh, frame):
     }
 
 
-def confirm_identity(app, frame, expected_name, db, expected_point=None):
+def confirm_identity(app, frame, expected_name, db, expected_point=None, prior_embs=None):
     """
     Kiểm tra lại danh tính bằng InsightFace ở cuối phiên 2 giây.
     Nếu có truyền expected_point (tọa độ mũi từ MediaPipe), bắt buộc mặt được chọn
@@ -551,8 +598,50 @@ def confirm_identity(app, frame, expected_name, db, expected_point=None):
     else:
         target_face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
 
-    name, score = recognize(target_face.normed_embedding, db, THRESHOLD)
+    emb = target_face.normed_embedding
+    if prior_embs:
+        # Khung cuối phải là CÙNG người với các khung lúc bắt đầu xác minh; đổi người giữa chừng -> chặn
+        if float(emb @ _fuse(prior_embs)) < FUSE_MIN_CONSIST:
+            return False, float(recognize(emb, db, THRESHOLD)[1])
+        name, score = recognize_fused(emb, prior_embs, db, THRESHOLD)
+    else:
+        name, score = recognize(emb, db, THRESHOLD)
     return (name == expected_name), score
+
+
+# ============ 2c. GỘP NHIỀU KHUNG HÌNH (ỔN ĐỊNH ĐIỂM NHẬN DIỆN) ============
+# Chấm trên 1 khung thì 1 khung hơi nhoè/chớp mắt là tụt điểm. Lấy trung bình embedding của vài lần dò
+# liên tiếp CỦA CÙNG 1 KHUÔN MẶT rồi mới so: nhiễu triệt tiêu, người quen lên điểm ổn định hơn,
+# người lạ không vì thế mà giống ai hơn. Ngưỡng THRESHOLD giữ nguyên.
+FUSE_FRAMES = 4          # gộp tối đa 4 lần dò gần nhất của cùng 1 mặt (~1 giây)
+FUSE_MAX_GAP = 1.5       # quá 1.5 s không thấy lại mặt đó -> bắt đầu đếm lại
+FUSE_MIN_CONSIST = 0.5   # mẫu mới phải giống trung bình các mẫu trước >= 0.5 (cùng người) mới được gộp
+FUSE_IOU = 0.3           # khung mặt mới phải trùng khung cũ >= 30% (cùng vị trí)
+
+
+def _fuse(embs):
+    m = np.mean(np.asarray(embs, dtype=np.float32), axis=0)
+    n = float(np.linalg.norm(m))
+    return m / n if n > 0 else m
+
+
+def _iou(a, b):
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def recognize_fused(emb, history, db, threshold):
+    """So khớp bằng trung bình (history + emb); lấy kết quả tốt hơn giữa gộp và khung đơn.
+    history phải là các mẫu CÙNG khuôn mặt (đã kiểm tra trước)."""
+    name, score = recognize(emb, db, threshold)
+    if history:
+        n2, s2 = recognize(_fuse(list(history) + [emb]), db, threshold)
+        if s2 > score:
+            name, score = n2, s2
+    return name, score
 
 
 # ============ 3. LOG + SNAPSHOT + NHẬT KÝ KIỂM TOÁN ============
@@ -568,6 +657,11 @@ def init_logging():
 
 def log_event(name, score: float, frame=None, status: str = ""):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Báo sự kiện cho chatbot + app (ai mở cửa, người lạ...). Chỉ gửi 3 loại có ý nghĩa an ninh;
+    # "allowed" để app (NotificationMqttMonitor) không hiểu nhầm NO_PERMISSION thành "đã mở cửa".
+    if status in ("UNLOCKED", "UNKNOWN", "NO_PERMISSION"):
+        pub_json(TOPIC_FACE_EVENT, {"status": status, "name": name or "", "allowed": status == "UNLOCKED",
+                                    "score": round(float(score), 3), "ts": round(time.time(), 1)})
     snapshot_path = ""
     if SAVE_SNAPSHOT and frame is not None:
         safe_name = name if name else "unknown"
@@ -671,6 +765,7 @@ class MotionGate:
 
     def __init__(self):
         self.bg = None
+        self._clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4))
         self.hits = 0
         self.active_cells = 0
         self.awake_until = 0.0
@@ -683,6 +778,10 @@ class MotionGate:
             W, H = MOTION_SIZE
             x1, y1, x2, y2 = MOTION_ROI
             gray = gray[int(y1 * H):int(y2 * H), int(x1 * W):int(x2 * W)]
+        # Phòng tối: người cử động chỉ làm điểm ảnh đổi vài đơn vị, không qua MOTION_PIXEL_DELTA
+        # -> giãn tương phản trước khi so (lọc mờ bên dưới + cần 2 lần liên tiếp vẫn chặn nhiễu hạt).
+        if float(gray.mean()) < MOTION_DARK_MEAN:
+            gray = self._clahe.apply(gray)
         g = cv2.GaussianBlur(gray, (5, 5), 0).astype(np.float32)
         return g - g.mean()          # bỏ chênh lệch sáng toàn cục (đèn bật/tắt, auto-exposure)
 
@@ -744,6 +843,9 @@ class DoorController:
         self.banner_info = None
         self.overlay_items, self.overlay_t = [], 0.0
         self.frame_count = 0
+        self.stranger_backoff_until = 0.0   # đang có người lạ đứng lâu -> dò thưa hơn tới thời điểm này
+        self.face_tracks = []               # [{box, embs, t}] để gộp nhiều lần dò của cùng 1 mặt
+        self.last_detect_t = 0.0
 
         self.seen_req = deque(maxlen=50)
         self.cmd_times = deque()
@@ -1269,7 +1371,8 @@ class DoorController:
         if v["hold"] >= GAZE_HOLD_SECONDS and v["blinked"]:
             if RECHECK_IDENTITY_AT_END:
                 same, sc = confirm_identity(
-                    self.app, frame, name, self.db, expected_point=g.get("nose_xy")
+                    self.app, frame, name, self.db, expected_point=g.get("nose_xy"),
+                    prior_embs=v.get("embs"),
                 )
                 if same:
                     finished = "UNLOCKED"
@@ -1330,13 +1433,36 @@ class DoorController:
         log_event(name, score, frame, status=finished if purpose == "unlock" else f"OWNER_{finished}")
 
     # ---------- IDLE ----------
+    def _track_for(self, box, emb, now):
+        """Tìm (hoặc tạo) track của khuôn mặt này; trả về danh sách embedding TRƯỚC khung hiện tại."""
+        self.face_tracks = [t for t in self.face_tracks if now - t["t"] <= FUSE_MAX_GAP]
+        best, best_iou = None, FUSE_IOU
+        for t in self.face_tracks:
+            iou = _iou(t["box"], box)
+            if iou >= best_iou:
+                best, best_iou = t, iou
+        if best is None:
+            best = {"box": box, "embs": deque(maxlen=FUSE_FRAMES - 1), "t": now}
+            self.face_tracks.append(best)
+        elif best["embs"] and float(emb @ _fuse(best["embs"])) < FUSE_MIN_CONSIST:
+            best["embs"].clear()            # cùng chỗ nhưng là người khác -> đếm lại
+        history = list(best["embs"])
+        best["embs"].append(emb)
+        best["box"], best["t"] = box, now
+        return history
+
     def _tick_idle(self, frame, now, ops):
         if self.pending is None:
             self._housekeeping(now)
 
         # ---------------- IDLE (QUÉT NHẬN DIỆN MẶT MỖI FRAME_SKIP) ----------------
-        if self.frame_count % FRAME_SKIP != 0:
+        if now < self.stranger_backoff_until:
+            # Người lạ đứng lâu trước camera: chỉ dò 1 lần/giây thay vì ~4 lần/giây
+            if now - self.last_detect_t < STRANGER_BACKOFF_INTERVAL:
+                return
+        elif self.frame_count % FRAME_SKIP != 0:
             return
+        self.last_detect_t = now
 
         t0 = time.time()
         faces = self.app.get(frame)
@@ -1352,7 +1478,10 @@ class DoorController:
             if w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
                 continue
 
-            name, score = recognize(face.normed_embedding, self.db, THRESHOLD)
+            emb = face.normed_embedding
+            history = self._track_for((x1, y1, x2, y2), emb, now)
+            name, score = recognize_fused(emb, history, self.db, THRESHOLD)
+            fused_n = len(history) + 1          # số lần dò đã gộp
             if DEBUG_FRAMES:
                 print(f"[Debug]   Kết quả: {name or 'unknown'} (score={score:.3f})")
 
@@ -1361,6 +1490,7 @@ class DoorController:
             self.overlay_items.append((x1, y1, x2, y2, color, label))
 
             if name:
+                self.stranger_backoff_until = 0.0      # thấy thành viên -> quay lại dò bình thường
                 if now < self.cooldown_until.get(name, 0.0):
                     continue
                 print(f"  -> [Hành động] Xin chào {name}!")
@@ -1371,18 +1501,22 @@ class DoorController:
                           f"để xác nhận lệnh '{self.pending['kind']}'...")
                     self.state = "VERIFYING"
                     self.verify = new_verification(name, score, purpose="owner_confirm")
+                    self.verify["embs"] = history + [emb]
                     break
 
                 if self.can_unlock(name):
                     print(f"  -> [Verify] Hãy nhìn thẳng vào camera {GAZE_HOLD_SECONDS:.0f}s và chớp mắt 1 lần...")
                     self.state = "VERIFYING"
                     self.verify = new_verification(name, score, purpose="unlock")
+                    self.verify["embs"] = history + [emb]
                     break
                 else:
                     print(f"  -> [Info] {name} không có quyền mở khoá tự động, chỉ ghi log.")
                     self.cooldown_until[name] = now + FAIL_COOLDOWN_SECONDS
                     log_event(name, score, frame, status="NO_PERMISSION")
-            else:
+            elif fused_n >= FUSE_FRAMES:
+                # Chỉ kết luận "người lạ" khi đã gộp đủ khung mà vẫn không khớp (tránh dò thưa người quen sát ngưỡng)
+                self.stranger_backoff_until = now + STRANGER_BACKOFF_SECONDS
                 if now - self.last_unknown_log_t >= UNKNOWN_LOG_COOLDOWN_SECONDS:
                     self.last_unknown_log_t = now
                     log_event(None, score, frame, status="UNKNOWN")
@@ -1460,17 +1594,23 @@ def main():
         except Exception as e:
             print(f"[WARN] Không khởi tạo được TFT, bỏ qua: {e}")
 
-    cap = cv2.VideoCapture(CAMERA_SOURCE, cv2.CAP_V4L2)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-
-    if not cap.isOpened():
-        raise RuntimeError("Không mở được camera. Kiểm tra lại CAMERA_SOURCE hoặc kết nối camera.")
+    # Camera CSI: tự giới hạn AWAKE_MAX_FPS khung/giây ngay ở cảm biến; vòng lặp bên dưới vẫn tự giới hạn thêm
+    try:
+        cap = open_camera(CAMERA_SOURCE, CAMERA_WIDTH, CAMERA_HEIGHT, fps=AWAKE_MAX_FPS)
+    except RuntimeError as e:
+        raise RuntimeError(f"Không mở được camera ({e}). Kiểm tra lại CAMERA_SOURCE hoặc kết nối camera.") from e
 
     print("[Camera] Đã kết nối. Nhấn 'q' để thoát." if SHOW_WINDOW else "[Camera] Đã kết nối (headless).")
 
     ctrl = DoorController(app, face_mesh, db, members)
     gate = MotionGate() if EVENT_DRIVEN else None
+    last_awake_frame = 0.0
+    print(f"[IR] Ảnh đưa vào AI: {'xám + CLAHE (camera hồng ngoại)' if FACE_IR_MODE != 'off' else 'màu gốc'}")
+    ir_on = None              # đèn hồng ngoại đang chiếu? (đoán từ độ bão hoà màu của khung)
+    last_ir_check = 0.0
+    backlight = BacklightCompensator(cap)   # xử lý ngược sáng: bù sáng theo độ sáng trên mặt
+    print(f"[Ngược sáng] {'BẬT' if BACKLIGHT_ENABLED else 'TẮT'}"
+          f"{' (bù sáng cảm biến + gamma)' if backlight.can_ev else ' (chỉ gamma phần mềm)'}")
 
     try:
         while True:
@@ -1499,6 +1639,10 @@ def main():
                 due = now - gate.last_check >= 1.0 / STANDBY_CHECK_FPS
                 if not awake and not due:
                     continue                      # bỏ frame, không decode
+            if awake and not due and now - last_awake_frame < 1.0 / AWAKE_MAX_FPS:
+                continue                          # đang thức: tối đa AWAKE_MAX_FPS khung/giây, khung dư bỏ không decode
+            if awake:
+                last_awake_frame = now
             ret, frame = cap.retrieve()
             if not ret:
                 continue
@@ -1508,16 +1652,34 @@ def main():
                     print(f"[Motion] Có chuyển động (active_cells={gate.active_cells}) -> đánh thức AI")
                 awake = awake or now < gate.awake_until
 
+            # Theo dõi ngày/đêm (đèn IR tự bật khi tối) - chỉ để log và hiển thị, mỗi 2 s một lần
+            if now - last_ir_check >= 2.0:
+                last_ir_check = now
+                ir = is_ir_scene(frame)
+                if ir != ir_on:
+                    ir_on = ir
+                    print(f"[IR] {'Đèn hồng ngoại đang chiếu (ảnh đen trắng)' if ir else 'Ảnh có màu (ban ngày)'}")
+
             if awake:
-                ops = ctrl.process_frame(frame)
+                # AI luôn nhận ảnh xám + CLAHE (giống lúc đăng ký); hình hiển thị vẫn giữ màu gốc
+                ops = ctrl.process_frame(prepare_for_ai(frame, backlight.gamma))
+                # Đang xác minh chớp mắt/nhìn thẳng: giữ nguyên độ sáng để không làm nhiễu phép đo
+                backlight.update(frame, ops, now, hold=(ctrl.state == "VERIFYING"))
+                if ir_on:
+                    ops.append(("text", "IR", (CAMERA_WIDTH - 40, 25), 0.6, COLOR_INFO))
                 # Đang thấy mặt thì chưa cho ngủ
                 if gate and ctrl.overlay_items and now - ctrl.overlay_t < 1.0:
                     gate.extend(now)
             else:
                 ctrl._housekeeping(now)           # vẫn tải lại file / dọn rác khi đang ngủ
+                backlight.relax(now)              # về bù sáng 0 khi đã ngủ đủ lâu
                 ops = [("text", "STANDBY", (10, 30), 0.6, COLOR_INFO)]
 
-            display_frame = render_overlay(frame.copy(), ops, mirror=False)
+            if STREAM_VIEW == "ai":
+                ops = ops + [("text", backlight.status(), (10, CAMERA_HEIGHT - 12), 0.5, COLOR_WARN)]
+                display_frame = render_overlay(prepare_for_ai(frame, backlight.gamma), ops, mirror=False)
+            else:
+                display_frame = render_overlay(frame.copy(), ops, mirror=False)
             if STREAM_ENABLED:
                 publish(display_frame)
             if tft is not None:

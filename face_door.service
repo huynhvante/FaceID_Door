@@ -1,0 +1,27 @@
+# /etc/systemd/system/face_door.service
+# Đổi 2 đường dẫn /home/hvt/code/face_ID cho đúng thư mục chứa recognition_faceID.py của bạn.
+[Unit]
+Description=Face recognition door (recognition_faceID.py)
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hvt
+WorkingDirectory=/home/hvt/code/face_ID
+EnvironmentFile=/etc/face-door.env
+# Broker MQTT trong nhà (Mosquitto trên Pi). Phải đứng SAU để ghi đè MQTT_PASSWORD của HiveMQ ở trên.
+# Không có file này -> dùng HiveMQ Cloud như cũ.
+EnvironmentFile=-/etc/smarthome-mqtt.env
+Environment=PYTHONUNBUFFERED=1
+# Chạy bằng Python hệ thống (thư viện cài thẳng vào hệ thống, không dùng venv) - cần cho Picamera2 (camera CSI)
+ExecStart=/usr/bin/python3 recognition_faceID.py
+Restart=always
+RestartSec=5
+SupplementaryGroups=video gpio spi i2c
+# Nhận diện khuôn mặt chỉ chạy trên nhân 0-1; nhân 2-3 dành cho Ollama (qwen) của chatbot
+CPUAffinity=0 1
+Environment=FACE_AI_THREADS=2
+
+[Install]
+WantedBy=multi-user.target

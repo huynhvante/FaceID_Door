@@ -1,3 +1,4 @@
+import os
 import time
 import argparse
 import threading
@@ -6,7 +7,8 @@ import sys
 import cv2
 from flask import Flask, Response
 
-from enroll import CAMERA_WIDTH, CAMERA_HEIGHT, load_model, extract_embedding
+from camera_source import open_camera
+from enroll import CAMERA_WIDTH, CAMERA_HEIGHT, load_model, extract_embeddings
 from face_store import (DB_PATH, load_db, save_db, load_members,
                         validate_name, name_taken)
 
@@ -30,25 +32,8 @@ lock = threading.Lock()
 
 
 def open_source(source):
-    # source là số (camera USB) hoặc URL (rtsp://..., http://...)
-    if isinstance(source, str) and source.isdigit():
-        source = int(source)
-
-    if isinstance(source, int):
-        if sys.platform.startswith("win"):
-            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)   # Windows
-        elif sys.platform.startswith("linux"):
-            cap = cv2.VideoCapture(source, cv2.CAP_V4L2)    # Raspberry Pi / Linux
-        else:
-            cap = cv2.VideoCapture(source)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-    else:
-        cap = cv2.VideoCapture(source)
-
-    if not cap.isOpened():
-        raise RuntimeError(f"Không mở được nguồn video: {source}")
-    return cap
+    # source: "csi" (camera CSI cổng 22 pin của Pi 5), số (webcam USB) hoặc URL (rtsp://..., http://...)
+    return open_camera(source, CAMERA_WIDTH, CAMERA_HEIGHT)
 
 
 @app_web.route("/")
@@ -81,11 +66,14 @@ def publish(frame):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("name")
-    parser.add_argument("--source", default="0", help="0 = camera USB, hoặc URL stream")
+    parser.add_argument("--source", default=os.environ.get("CAMERA_SOURCE", "csi"),
+                        help="csi = camera CSI cổng 22 pin (mặc định), 0 = camera USB, hoặc URL stream")
     parser.add_argument("--samples", type=int, default=8)
     parser.add_argument("--interval", type=float, default=1.5, help="giây giữa 2 lần lấy mẫu")
     parser.add_argument("--port", type=int, default=5000)
     parser.add_argument("--replace", action="store_true")
+    parser.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True,
+                        help="Tạo thêm mẫu mô phỏng tối/thiếu sáng/chói/nhoè từ mỗi lần chụp (mặc định bật)")
     args = parser.parse_args()
 
     name, err = validate_name(args.name)
@@ -108,13 +96,14 @@ def main():
     print("Bắt đầu sau 5 giây, hãy vào vị trí...")
 
     embeddings = []
+    shots = 0
     start = time.time() + 5
     last_try = 0
     last_box = None
     status = ""
 
     try:
-        while len(embeddings) < args.samples:
+        while shots < args.samples:
             ret, frame = cap.read()
             if not ret:
                 time.sleep(0.1)
@@ -122,21 +111,20 @@ def main():
 
             now = time.time()
             show = frame.copy()
-            hint = HINTS[len(embeddings) % len(HINTS)]
+            hint = HINTS[shots % len(HINTS)]
 
             if now < start:
                 status = f"Chuan bi... {start - now:.0f}s"
             elif now - last_try >= args.interval:
                 last_try = now
-                emb, err = extract_embedding(app, frame)
-                faces = app.get(frame)
-                last_box = faces[0].bbox.astype(int) if len(faces) == 1 else None
-                if emb is None:
+                embs, last_box, err = extract_embeddings(app, frame, args.augment)
+                if not embs:
                     status = f"Bo qua: {err}"
                 else:
-                    embeddings.append(emb)
-                    status = f"Da lay mau {len(embeddings)}/{args.samples}"
-                    print(status)
+                    embeddings.extend(embs)
+                    shots += 1
+                    status = f"Da lay mau {shots}/{args.samples}"
+                    print(f"{status}" + (f" (+{len(embs) - 1} bien the anh sang)" if args.augment else ""))
 
             if last_box is not None:
                 x1, y1, x2, y2 = last_box
@@ -153,7 +141,7 @@ def main():
         db[args.name] = embeddings
     save_db(db, DB_PATH)
     m = load_members(db)[args.name]      # tự tạo hồ sơ cho người mới
-    print(f"Đã lưu '{args.name}' ({len(embeddings)} embedding). DB có {len(db)} người.")
+    print(f"Đã lưu '{args.name}' ({shots} lần chụp -> {len(embeddings)} embedding). DB có {len(db)} người.")
     print(f"Hồ sơ: role={m['role']}, can_unlock={m['can_unlock']} (cấp quyền mở cửa trong app nếu cần).")
 
 
