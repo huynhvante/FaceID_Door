@@ -9,6 +9,7 @@ if os.path.isdir(_VENV_SITE) and _VENV_SITE not in sys.path:
 import csv
 import json
 import queue
+import random
 import re
 import time
 import threading
@@ -29,6 +30,11 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
+try:
+    from anti_spoof import AntiSpoof
+except ImportError as _e:
+    raise SystemExit(f"[LỖI] Không nạp được anti_spoof.py ({_e}). Cần file anti_spoof.py nằm CẠNH "
+                     f"recognition_faceID.py trong {os.path.dirname(os.path.abspath(__file__))}")
 from camera_source import (open_camera, prepare_for_ai, is_ir_scene, FACE_IR_MODE,
                            BacklightCompensator, BACKLIGHT_ENABLED)
 from face_store import (
@@ -45,7 +51,10 @@ MODEL_NAME = "buffalo_l"               # đổi sang "buffalo_s" nếu muốn nh
 DET_SIZE = (320, 320)
 CTX_ID = -1                            # -1 = CPU
 
-THRESHOLD = 0.8                        # Ngưỡng Cosine Similarity của InsightFace
+THRESHOLD = 0.7                        # Ngưỡng Cosine Similarity của InsightFace
+THRESHOLD_night = 0.65                 # Ngưỡng khi ban đêm dùng đèn hồng ngoại (ảnh đen trắng, điểm khớp thấp hơn)
+# Ban đêm (đèn IR đang chiếu) dùng THRESHOLD_night cho nhận diện mở cửa và kiểm tra lại danh tính cuối phiên.
+# Đăng ký người mới vẫn dùng THRESHOLD (chặt hơn) để không nhận nhầm người đã có.
 FRAME_SKIP = 4                         # dò mặt mỗi 4 khung (camera giới hạn 15 khung/giây -> ~4 lần dò/giây)
 # ---- Giới hạn CPU (để chừa nhân 2-3 cho chatbot qwen) ----
 AWAKE_MAX_FPS = 15                     # khi thức: xử lý tối đa 15 khung/giây (đủ bắt chớp mắt 40-500 ms)
@@ -128,6 +137,26 @@ BLINK_MAX_DURATION = 0.50              # Nhắm rồi mở lại trong tối đa
 REQUIRE_BLINK_LIVENESS = True          # True = Bắt buộc nhìn thẳng 2s + có 1 lần chớp mắt
 
 RECHECK_IDENTITY_AT_END = True
+
+# ============ CHỐNG GIẢ MẠO: ẢNH / VIDEO TRÊN ĐIỆN THOẠI (A + B) ============
+# A. Mô hình MiniFASNet (anti_spoof.py) chấm "mặt thật hay ảnh/màn hình" trên ẢNH MÀU GỐC suốt phiên 2 s.
+# B. Thử thách ngẫu nhiên: quay mặt sang TRÁI/PHẢI theo chữ trên màn hình (video quay sẵn không làm theo được).
+#    Chỉ dùng B khi A không chắc chắn, khi ban đêm (ảnh hồng ngoại đen trắng, A kém tin cậy) hoặc thiếu mô hình.
+# Thư mục mô hình KHÔNG được trùng tên với file anti_spoof.py (Python sẽ nạp nhầm thư mục thay cho file)
+ANTI_SPOOF_DIR = os.path.join(BASE_DIR, "anti_spoof_models")   # chứa 2 file .onnx
+ANTI_SPOOF_EVERY = 2                   # chấm 1 trên 2 khung trong phiên xác minh (đỡ tốn CPU)
+ANTI_SPOOF_MIN_SAMPLES = 3             # cần ít nhất 3 lần chấm mới dùng điểm trung bình
+LIVE_PASS = 0.75                       # điểm "thật" trung bình >= mức này -> mặt thật
+LIVE_SPOOF = 0.35                      # điểm "thật" trung bình <= mức này -> ẢNH/VIDEO -> báo động
+CHALLENGE_STEPS = 2                    # số lần quay mặt (hướng ngẫu nhiên mỗi lần)
+CHALLENGE_STEP_TIMEOUT = 4.0           # mỗi lần quay có tối đa 4 s
+CHALLENGE_TURN = 0.18                  # |head_off| phải đạt mức này theo đúng hướng (lớn hơn MAX_HEAD_OFFSET_X)
+CHALLENGE_CENTER = 0.08                # giữa 2 lần quay phải về lại nhìn thẳng (|head_off| < mức này)
+CHALLENGE_STATIC_MAX = 0.06            # cả thử thách đầu gần như không nhúc nhích -> không phản ứng = ảnh/video
+CHALLENGE_LEFT_SIGN = 1                # dấu của head_off khi người dùng quay sang TRÁI của họ (thử thấy ngược thì đổi -1)
+SPOOF_COOLDOWN_SECONDS = 30.0          # phát hiện giả mạo: khoá tên đó 30 s
+SPOOF_ALERT_GAP_SECONDS = 30.0         # cảnh báo lên app tối đa 1 lần / 30 s
+SPOOF_SNAPSHOT = True                  # luôn lưu ảnh màu bằng chứng khi phát hiện giả mạo
 DEBUG_GAZE = True
 
 
@@ -213,6 +242,8 @@ FAIL_BANNERS = {
     "IDENTITY_MISMATCH": "MISMATCH!",
     "NO_BLINK": "NO BLINK!",
     "GAZE_TIMEOUT": "GAZE TIMEOUT!",
+    "SPOOF": "FAKE FACE (ANH/VIDEO)!",
+    "CHALLENGE_FAIL": "CHALLENGE FAIL!",
 }
 
 
@@ -552,6 +583,11 @@ def analyze_gaze(face_mesh, frame):
 
     is_eyes_closed = (ear < EYE_OPEN_MIN_EAR)
 
+    # Khung mặt (pixel) từ toàn bộ điểm mốc -> dùng cắt ảnh cho mô hình chống giả mạo
+    xs = [p.x for p in lm]
+    ys = [p.y for p in lm]
+    box = (min(xs) * w, min(ys) * h, max(xs) * w, max(ys) * h)
+
     if is_eyes_closed:
         reason = "eyes_closed"
     elif abs(head_offset) > MAX_HEAD_OFFSET_X:
@@ -571,10 +607,11 @@ def analyze_gaze(face_mesh, frame):
         "head_off": head_offset,
         "iris_pts": iris_pts,
         "nose_xy": (x_nose, y_nose),  # Dùng để đối chiếu cùng 1 khuôn mặt với InsightFace
+        "box": box,
     }
 
 
-def confirm_identity(app, frame, expected_name, db, expected_point=None, prior_embs=None):
+def confirm_identity(app, frame, expected_name, db, expected_point=None, prior_embs=None, threshold=THRESHOLD):
     """
     Kiểm tra lại danh tính bằng InsightFace ở cuối phiên 2 giây.
     Nếu có truyền expected_point (tọa độ mũi từ MediaPipe), bắt buộc mặt được chọn
@@ -602,10 +639,10 @@ def confirm_identity(app, frame, expected_name, db, expected_point=None, prior_e
     if prior_embs:
         # Khung cuối phải là CÙNG người với các khung lúc bắt đầu xác minh; đổi người giữa chừng -> chặn
         if float(emb @ _fuse(prior_embs)) < FUSE_MIN_CONSIST:
-            return False, float(recognize(emb, db, THRESHOLD)[1])
-        name, score = recognize_fused(emb, prior_embs, db, THRESHOLD)
+            return False, float(recognize(emb, db, threshold)[1])
+        name, score = recognize_fused(emb, prior_embs, db, threshold)
     else:
-        name, score = recognize(emb, db, THRESHOLD)
+        name, score = recognize(emb, db, threshold)
     return (name == expected_name), score
 
 
@@ -655,15 +692,22 @@ def init_logging():
             writer.writerow(["timestamp", "name", "score", "snapshot_path", "status"])
 
 
-def log_event(name, score: float, frame=None, status: str = ""):
+def log_event(name, score: float, frame=None, status: str = "", extra=None, publish=True):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    # Báo sự kiện cho chatbot + app (ai mở cửa, người lạ...). Chỉ gửi 3 loại có ý nghĩa an ninh;
+    # Báo sự kiện cho chatbot + app (ai mở cửa, người lạ, giả mạo...). Chỉ gửi loại có ý nghĩa an ninh;
     # "allowed" để app (NotificationMqttMonitor) không hiểu nhầm NO_PERMISSION thành "đã mở cửa".
-    if status in ("UNLOCKED", "UNKNOWN", "NO_PERMISSION"):
-        pub_json(TOPIC_FACE_EVENT, {"status": status, "name": name or "", "allowed": status == "UNLOCKED",
-                                    "score": round(float(score), 3), "ts": round(time.time(), 1)})
+    # SPOOF: "name" là người bị GIẢ DANH (khuôn mặt trên ảnh/video), "danger": true -> app báo nguy hiểm.
+    if publish and status in ("UNLOCKED", "UNKNOWN", "NO_PERMISSION", "SPOOF"):
+        payload = {"status": status, "name": name or "", "allowed": status == "UNLOCKED",
+                   "score": round(float(score), 3), "ts": round(time.time(), 1)}
+        if status == "SPOOF":
+            payload["danger"] = True
+        if extra:
+            payload.update(extra)
+        pub_json(TOPIC_FACE_EVENT, payload)
     snapshot_path = ""
-    if SAVE_SNAPSHOT and frame is not None:
+    if (SAVE_SNAPSHOT or (status == "SPOOF" and SPOOF_SNAPSHOT)) and frame is not None:
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
         safe_name = name if name else "unknown"
         snapshot_path = os.path.join(
             SNAPSHOT_DIR, f"{safe_name}_{timestamp.replace(':', '-')}.jpg"
@@ -757,6 +801,9 @@ def new_verification(name, score, purpose="unlock"):
         "closed_since": None,                      # Thời điểm bắt đầu nhắm mắt
         "blinked": not REQUIRE_BLINK_LIVENESS,     # True khi hoàn tất chu trình Nhắm -> Mở (<= 0.5s)
         "n": 0,
+        "live": [],                                # điểm "mặt thật" của mô hình chống giả mạo trong phiên
+        "challenge": None,                         # danh sách hướng phải quay (+1 TRÁI, -1 PHẢI) khi đang thử thách
+        "challenge_ok": False,
     }
 
 
@@ -840,6 +887,10 @@ class DoorController:
 
         self.cooldown_until = {}
         self.last_unknown_log_t = 0.0
+        self.anti = AntiSpoof(ANTI_SPOOF_DIR, threads=1)
+        self.raw_frame = None              # ảnh MÀU gốc của khung hiện tại (vòng lặp chính gán trước process_frame)
+        self.ir_on = False                 # đang chạy bằng đèn hồng ngoại (ảnh đen trắng)?
+        self.last_spoof_alert = 0.0
         self.banner_info = None
         self.overlay_items, self.overlay_t = [], 0.0
         self.frame_count = 0
@@ -863,6 +914,10 @@ class DoorController:
     def can_unlock(self, name):
         m = self.members.get(name)
         return bool(m and m.get("can_unlock") is True)
+
+    def threshold(self):
+        """Ngưỡng Cosine đang dùng: ban đêm (đèn hồng ngoại) thấp hơn ban ngày."""
+        return THRESHOLD_night if self.ir_on else THRESHOLD
 
     def is_owner(self, name):
         m = self.members.get(name)
@@ -1326,6 +1381,29 @@ class DoorController:
         for pt in g.get("iris_pts", []):
             ops.append(("circle", pt, 3, (0, 255, 255)))
 
+        # ---- B. Đang làm thử thách quay mặt: bỏ qua phần nhìn thẳng / chớp mắt ----
+        if v["challenge"] is not None:
+            res = self._tick_challenge(v, g, now, ops)
+            if res is None:
+                return
+            if res == "OK":
+                v["challenge"] = None
+                v["challenge_ok"] = True
+                v["t_start"] = now                # thêm thời gian để nhìn thẳng lại (kiểm tra danh tính cuối)
+                v["fail_since"] = None
+                print("  -> [Liveness] Vượt qua thử thách quay mặt -> nhìn thẳng lại để kiểm tra danh tính.")
+                return
+            if res == "SPOOF":
+                v["spoof_reason"] = "challenge_static"
+            self._finish_verify(v, res, frame, now)   # "SPOOF" / "CHALLENGE_FAIL"
+            return
+
+        # ---- A. Mô hình chống giả mạo chấm trên ẢNH MÀU GỐC (không phải ảnh xám đưa vào AI) ----
+        if self.anti.ready and v["n"] % ANTI_SPOOF_EVERY == 0 and "box" in g:
+            live = self.anti.score(self.raw_frame, g["box"])
+            if live is not None:
+                v["live"].append(live)
+
         # Kiểm tra chu trình chớp mắt chuẩn: Nhắm (ear < ngưỡng) rồi Mở lại trong khoảng 0.04s - 0.5s
         if "ear" in g:
             if g["is_eyes_closed"]:
@@ -1346,7 +1424,7 @@ class DoorController:
         else:
             if v["fail_since"] is None:
                 v["fail_since"] = now
-            elif now - v["fail_since"] > GAZE_GRACE_SECONDS:
+            elif now - v["fail_since"] > GAZE_GRACE_SECONDS and not v["challenge_ok"]:
                 if v["hold"] > 0:
                     print(f"  [Gaze] Lệch ánh nhìn đồng tử ({g['reason']}) -> reset T=0")
                 v["hold"] = 0.0
@@ -1364,15 +1442,26 @@ class DoorController:
         ops.append(("text",
                     f"{prefix}{disp}: Gaze {v['hold']:.1f}/{GAZE_HOLD_SECONDS:.0f}s | Blink: {blink_str}",
                     (10, 30), 0.65, COLOR_INFO))
+        if v["challenge_ok"]:
+            ops.append(("text", "Nhin thang lai camera", (10, 60), 0.65, COLOR_INFO))
+        elif v["live"]:
+            ops.append(("text", f"Live {np.mean(v['live']):.2f}", (10, 60), 0.55, COLOR_INFO))
 
         finished = None
 
-        # Khi đã nhìn thẳng đủ 2s VÀ đã hoàn tất chớp mắt
-        if v["hold"] >= GAZE_HOLD_SECONDS and v["blinked"]:
-            if RECHECK_IDENTITY_AT_END:
+        # Khi đã nhìn thẳng đủ 2s VÀ đã hoàn tất chớp mắt (sau thử thách: phải đang nhìn thẳng lại)
+        if v["hold"] >= GAZE_HOLD_SECONDS and v["blinked"] and (not v["challenge_ok"] or g["ok"]):
+            decision = self._liveness_decision(v)
+            if decision == "challenge":
+                self._start_challenge(v, now)
+                return
+            if decision == "spoof":
+                finished = "SPOOF"
+                v["spoof_reason"] = "model"
+            elif RECHECK_IDENTITY_AT_END:
                 same, sc = confirm_identity(
                     self.app, frame, name, self.db, expected_point=g.get("nose_xy"),
-                    prior_embs=v.get("embs"),
+                    prior_embs=v.get("embs"), threshold=self.threshold(),
                 )
                 if same:
                     finished = "UNLOCKED"
@@ -1387,12 +1476,109 @@ class DoorController:
                 finished = "NO_BLINK"
             else:
                 finished = "GAZE_TIMEOUT"
+            # Ảnh tĩnh / video không qua được, VÀ mô hình cũng thấy là ảnh/màn hình -> giả mạo (báo động)
+            m = self._live_mean(v)
+            if m is not None and m <= LIVE_SPOOF and not self.ir_on:
+                v["spoof_reason"] = f"model_{finished.lower()}"
+                finished = "SPOOF"
 
         if not finished:
             return
+        self._finish_verify(v, finished, frame, now)
 
+    # ---------- chống giả mạo ----------
+    def _live_mean(self, v):
+        if len(v["live"]) < ANTI_SPOOF_MIN_SAMPLES:
+            return None
+        return float(np.mean(v["live"]))
+
+    def _liveness_decision(self, v):
+        """'pass' = mặt thật, 'spoof' = ảnh/video, 'challenge' = chưa chắc -> bắt quay mặt."""
+        if v["challenge_ok"]:
+            return "pass"
+        m = self._live_mean(v)
+        v["live_mean"] = m
+        if not self.anti.ready or self.ir_on or m is None:
+            decision = "challenge"
+        elif m >= LIVE_PASS:
+            decision = "pass"
+        elif m <= LIVE_SPOOF:
+            decision = "spoof"
+        else:
+            decision = "challenge"
+        # Ghi điểm mỗi phiên để lấy số liệu thực nghiệm / chỉnh ngưỡng LIVE_PASS, LIVE_SPOOF
+        print(f"  -> [AntiSpoof] '{v['name']}': điểm thật TB={'-' if m is None else f'{m:.2f}'} "
+              f"({len(v['live'])} mẫu, IR={'có' if self.ir_on else 'không'}) -> {decision}")
+        return decision
+
+    def _start_challenge(self, v, now):
+        v["challenge"] = [random.choice((1, -1)) for _ in range(CHALLENGE_STEPS)]
+        v["ch_step"], v["ch_t"], v["ch_offs"], v["ch_center"] = 0, now, [], True
+        if self.ir_on:
+            why = "ban đêm, ảnh hồng ngoại"
+        elif not self.anti.ready:
+            why = "chưa có mô hình chống giả mạo"
+        elif v.get("live_mean") is None:
+            why = "chưa đủ mẫu chấm"
+        else:
+            why = f"điểm thật {v['live_mean']:.2f} chưa chắc chắn"
+        steps = ", ".join("TRAI" if d > 0 else "PHAI" for d in v["challenge"])
+        print(f"  -> [Liveness] Thử thách quay mặt ({why}): {steps}")
+
+    def _tick_challenge(self, v, g, now, ops):
+        """Trả None (đang làm), 'OK', 'SPOOF' (đầu không hề nhúc nhích) hoặc 'CHALLENGE_FAIL'."""
+        i = v["ch_step"]
+        want = v["challenge"][i]                      # +1 = TRÁI của người dùng, -1 = PHẢI
+        label = "TRAI" if want > 0 else "PHAI"
+        ops.append(("text", f"Quay mat sang {label} ({i + 1}/{len(v['challenge'])})", (10, 60), 0.75, COLOR_WARN))
+        off = g.get("head_off")
+        if off is not None:
+            off *= CHALLENGE_LEFT_SIGN
+            v["ch_offs"].append(off)
+            if v["ch_center"]:
+                if abs(off) < CHALLENGE_CENTER:       # phải nhìn thẳng trước rồi mới tính lần quay này
+                    v["ch_center"] = False
+            elif off * want >= CHALLENGE_TURN:
+                print(f"  -> [Thử thách] Đã quay sang {label} (head_off={off:+.2f})")
+                v["ch_step"] += 1
+                v["ch_t"] = now
+                v["ch_center"] = True
+                return "OK" if v["ch_step"] >= len(v["challenge"]) else None
+        if now - v["ch_t"] > CHALLENGE_STEP_TIMEOUT:
+            offs = v["ch_offs"]
+            static = len(offs) >= 5 and (max(offs) - min(offs)) < CHALLENGE_STATIC_MAX
+            print(f"  -> [Thử thách] Hết giờ: "
+                  f"{'đầu không hề nhúc nhích -> nghi ẢNH/VIDEO' if static else 'không quay đúng hướng'}.")
+            return "SPOOF" if static else "CHALLENGE_FAIL"
+        return None
+
+    def _finish_verify(self, v, finished, frame, now):
+        name, disp = v["name"], ascii_name(v["name"])
         purpose, score = v["purpose"], v["score"]
         self.state, self.verify = "IDLE", None
+
+        if finished == "SPOOF":
+            m = None if self.ir_on else v.get("live_mean")     # ban đêm điểm mô hình không dùng để quyết định
+            if m is None and not self.ir_on:
+                m = self._live_mean(v)
+            reason = v.get("spoof_reason") or "model"
+            print(f"  -> [GIẢ MẠO] Khuôn mặt '{name}' là ẢNH/VIDEO (lý do: {reason}, "
+                  f"điểm thật={'-' if m is None else f'{m:.2f}'}). KHÔNG mở cửa, gửi cảnh báo!")
+            self.cooldown_until[name] = now + SPOOF_COOLDOWN_SECONDS
+            self._banner(f"{disp}: {FAIL_BANNERS['SPOOF']}", COLOR_BAD, now)
+            alert = now - self.last_spoof_alert >= SPOOF_ALERT_GAP_SECONDS
+            if alert:
+                self.last_spoof_alert = now
+            log_event(name, score, self.raw_frame if self.raw_frame is not None else frame,
+                      status="SPOOF" if purpose == "unlock" else "OWNER_SPOOF",
+                      extra={"reason": reason, "live": None if m is None else round(m, 3),
+                             "ir": bool(self.ir_on)},
+                      publish=alert)
+            if purpose != "unlock" and alert:     # giả mạo cả lúc xác nhận lệnh chủ nhà -> vẫn báo động
+                pub_json(TOPIC_FACE_EVENT, {"status": "SPOOF", "name": name, "allowed": False, "danger": True,
+                                            "score": round(float(score), 3), "reason": reason,
+                                            "ts": round(time.time(), 1)})
+            return
 
         if finished == "UNLOCKED":
             if purpose == "owner_confirm":
@@ -1426,6 +1612,8 @@ class DoorController:
             print("  -> [FAIL] Kiểm tra lại danh tính cuối phiên không khớp, KHÔNG xác nhận.")
         elif finished == "NO_BLINK":
             print("  -> [FAIL] Đã nhìn thẳng đủ 2s nhưng không phát hiện chớp mắt (Nghi ngờ ảnh tĩnh).")
+        elif finished == "CHALLENGE_FAIL":
+            print("  -> [FAIL] Không quay mặt đúng hướng yêu cầu, KHÔNG mở cửa.")
         else:
             print(f"  -> [FAIL] Quá {VERIFY_TIMEOUT_SECONDS:.0f}s không duy trì ánh nhìn 2s, huỷ phiên.")
         self.cooldown_until[name] = now + FAIL_COOLDOWN_SECONDS
@@ -1480,10 +1668,10 @@ class DoorController:
 
             emb = face.normed_embedding
             history = self._track_for((x1, y1, x2, y2), emb, now)
-            name, score = recognize_fused(emb, history, self.db, THRESHOLD)
+            name, score = recognize_fused(emb, history, self.db, self.threshold())
             fused_n = len(history) + 1          # số lần dò đã gộp
             if DEBUG_FRAMES:
-                print(f"[Debug]   Kết quả: {name or 'unknown'} (score={score:.3f})")
+                print(f"[Debug]   Kết quả: {name or 'unknown'} (score={score:.3f}, ngưỡng={self.threshold():.2f})")
 
             color = COLOR_OK if name else (0, 0, 200)
             label = f"{ascii_name(name)} ({score:.2f})" if name else f"unknown ({score:.2f})"
@@ -1493,7 +1681,8 @@ class DoorController:
                 self.stranger_backoff_until = 0.0      # thấy thành viên -> quay lại dò bình thường
                 if now < self.cooldown_until.get(name, 0.0):
                     continue
-                print(f"  -> [Hành động] Xin chào {name}!")
+                print(f"  -> [Hành động] Xin chào {name}! (score={score:.3f}, "
+                      f"ngưỡng {self.threshold():.2f}{' - ban đêm IR' if self.ir_on else ''})")
 
                 # Có lệnh đang chờ: chủ nhà đứng trước camera = bắt đầu xác nhận lệnh
                 if self._pending_accepts(name):
@@ -1658,10 +1847,13 @@ def main():
                 ir = is_ir_scene(frame)
                 if ir != ir_on:
                     ir_on = ir
-                    print(f"[IR] {'Đèn hồng ngoại đang chiếu (ảnh đen trắng)' if ir else 'Ảnh có màu (ban ngày)'}")
+                    print(f"[IR] {'Đèn hồng ngoại đang chiếu (ảnh đen trắng)' if ir else 'Ảnh có màu (ban ngày)'}"
+                          f" -> ngưỡng nhận diện {THRESHOLD_night if ir else THRESHOLD:.2f}")
 
             if awake:
                 # AI luôn nhận ảnh xám + CLAHE (giống lúc đăng ký); hình hiển thị vẫn giữ màu gốc
+                ctrl.raw_frame = frame            # ảnh MÀU gốc cho mô hình chống giả mạo
+                ctrl.ir_on = bool(ir_on)
                 ops = ctrl.process_frame(prepare_for_ai(frame, backlight.gamma))
                 # Đang xác minh chớp mắt/nhìn thẳng: giữ nguyên độ sáng để không làm nhiễu phép đo
                 backlight.update(frame, ops, now, hold=(ctrl.state == "VERIFYING"))
